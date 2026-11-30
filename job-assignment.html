@@ -795,6 +795,7 @@ function jas3BreakRows(date){
   return rows;
 }
 async function syncJas3JobState(date,{manual=false}={}){
+  if(excelJobLocked())return;
   // JAS3는 jas_assignments / jas_breaks 컬렉션을 직접 읽는다.
   // 수동 전송 시 화면의 모든 배정과 휴게를 각 컬렉션에 동기화한다.
   if(!manual){setJas3JobBadge('JAS3 자동동기화 OFF · 수동만');return false;}
@@ -951,6 +952,7 @@ function currentJobState(){
   };
 }
 async function persistJobStateNow(){
+  if(excelJobLocked())return;
   const date=$('#opDate').value||todayLocal();
   setLiveSaveState('saving','저장 중...');
   try{
@@ -1018,7 +1020,7 @@ function hm(v){if(!v)return'';const m=String(v).match(/(\d{1,2}):(\d{2})/);retur
 function toMin(t){const m=hm(t).match(/(\d{2}):(\d{2})/);return m?Number(m[1])*60+Number(m[2]):null;}
 function fmtMin(n){n=(n%1440+1440)%1440;return `${String(Math.floor(n/60)).padStart(2,'0')}:${String(n%60).padStart(2,'0')}`;}
 function shiftTime(t,delta){const x=toMin(t);return x==null?'':fmtMin(x+delta);}
-function jobKey(j){return `${j.arrFlight||''}|${j.depFlight||''}|${j.reg||''}`;}
+function jobKey(j){return `${j.arrFlight||''}|${j.depFlight||''}|${j.reg||''}${j.excelRow!=null?'|EXCEL:'+j.excelRow:''}`;}
 function assignKey(j,side){return `${jobKey(j)}|${side}`;}
 function supportKey(j,side){return `${jobKey(j)}|${side}|SUPPORT`;}
 function supportIds(j,side){const v=assignments[supportKey(j,side)];return Array.isArray(v)?v.filter(Boolean):[];}
@@ -1884,7 +1886,7 @@ function renderJobs(){
   document.querySelectorAll('.supportCrewBtn').forEach(x=>x.onclick=()=>editSupportCrew(x.dataset.job,x.dataset.side));
   document.querySelectorAll('.memo').forEach(x=>x.oninput=()=>{assignments[x.dataset.memo]=x.value;saveAssignments();});
   $('#kJobs').textContent=ioJobs;$('#kTowJobs').textContent=towTotal;$('#kAssigned').textContent=assigned;$('#kUnassigned').textContent=Math.max(0,totalJobs-assigned);$('#kConflict').textContent=conflictRows;$('#jobBadge').textContent=(visibleJobs.length===jobs.length?`${jobs.length}행 · ${ioJobs} IN/OUT JOB`:`표시 ${visibleJobs.length}/${jobs.length}행 · ${ioJobs} IN/OUT JOB`);
-  renderAttendance();
+  renderAttendance();excelJobControls();
 }
 function renderTowJobs(){
   const bad=crewConflicts();
@@ -2131,8 +2133,8 @@ function renderBreaks(){
     };
   });
 }
-function renderAll(){renderJobs();renderTowJobs();renderBreaks();}
-async function reloadAll(){
+function renderAll(){renderJobs();renderTowJobs();renderBreaks();excelJobControls();}
+async function legacyReloadAll(){
   loadAssignments();
   await restoreJobStateFromDb();
   await loadStoredSkd();
@@ -2142,7 +2144,7 @@ async function reloadAll(){
   renderAll();
 }
 function shiftDate(n){const d=new Date(($('#opDate').value||todayLocal())+'T00:00:00');d.setDate(d.getDate()+n);$('#opDate').value=`${d.getFullYear()}-${String(d.getMonth()+1).padStart(2,'0')}-${String(d.getDate()).padStart(2,'0')}`;reloadAll();}
-['inPre','inPost','outPre','outPost'].forEach(id=>$('#'+id).onchange=buildJobs);
+['inPre','inPost','outPre','outPost'].forEach(id=>$('#'+id).onchange=()=>{if(excelJobSnapshot&&excelJobSnapshot.date===($('#opDate').value||todayLocal()))applyExcelJob(excelJobSnapshot);else if(!excelJobLocked())buildJobs();});
 
 function reportTeamLabel(c){return String(c?.displayName||crewDisplayName(c?.name||'')||c?.name||c?.id||'-');}
 function reportRowsForCrew(crewId){
@@ -2193,6 +2195,49 @@ function openDailyPdfReport(){
   w.document.close();
 }
 
+
+let excelJobSnapshot=null, excelJobBusy=false, excelJobReady=false, excelJobLoadedDate='', excelJobStamp='', excelJobQueue=Promise.resolve();
+function excelJobLocked(){return !excelJobReady||excelJobBusy||!!excelJobSnapshot||excelJobLoadedDate!==($('#opDate').value||todayLocal());}
+function excelJobControls(){
+ const locked=excelJobLocked();
+ document.querySelectorAll('.assign,.memo,.supportCrewBtn,.towAssign,.towRoleAssign,#jobExcelImportBtn,#jas3JobConnectBtn,#memberManualSaveBtn,#memberManualClearBtn').forEach(e=>e.disabled=locked);
+ if(excelJobSnapshot){setLiveSaveState('saved','EXCEL 읽기 전용 · 휴게 로컬');}
+}
+async function excelJobRows(table,date,order){
+ const rows=[];for(let offset=0;;offset+=500){const {data,error}=await sb.from(table).select('*').eq('flight_date',date).order(order).range(offset,offset+499);if(error)throw error;rows.push(...(data||[]));if((data||[]).length<500)return rows;}
+}
+async function readExcelJob(date){
+ const p=await sb.rpc('jas_excel_can_read');if(p.error||p.data!==true)throw new Error('EXCEL 조회 권한 없음');
+ const [f,c,j]=await Promise.all([excelJobRows('jas_excel_flights',date,'row_no'),excelJobRows('jas_excel_personnel',date,'id'),excelJobRows('jas_excel_jobs',date,'row_no')]);
+ if(!f.length&&!c.length&&!j.length)return null;
+ const stamps=new Set([...f,...c,...j].map(x=>x.updated_at));
+ if(stamps.size!==1||!f.length||!c.length||f.length!==j.length||f.some((x,i)=>x.row_no!==j[i].row_no))throw new Error('EXCEL snapshot incomplete; retry');
+ return {date,f,c,j,stamp:[...stamps][0]};
+}
+function applyExcelJob(s){
+ const counts=new Map();
+ crews=operationalCrewList(s.c.map(r=>{let name=String(r.group_no||'').trim(),code=r.shift_code||'';const k=name+'|'+code;const n=(counts.get(k)||0)+1;counts.set(k,n);return {id:'EXCEL|'+k+'|'+n,name,code,members:Array.isArray(r.members)?r.members.filter(Boolean).map(String):[],memberRoles:{},shift:shiftForCode(code)};}));
+ const inPre=Number($('#inPre').value||15),inPost=Number($('#inPost').value||25),outPre=Number($('#outPre').value||60),outPost=Number($('#outPost').value||10);
+ assignments={};const unresolved=[];
+ jobs=s.f.map((r,i)=>{const j={arrFlight:r.arr_flt||'',depFlight:r.dep_flt||'',reg:r.reg||'',sta:r.sta||'',eta:r.eta||r.sta||'',std:r.std||'',etd:r.etd||r.std||'',arrSpot:r.arr_spot||'',depSpot:r.dep_spot||'',org:r.origin||'',dest:r.destination||'',towSpot:'',arrRemark:'',depRemark:'',detail:{},excelRow:r.row_no};
+ j.inStart=j.eta?shiftTime(j.eta,-inPre):'';j.inEnd=j.eta?shiftTime(j.eta,inPost):'';j.outStart=j.etd?shiftTime(j.etd,-outPre):'';j.outEnd=j.etd?shiftTime(j.etd,outPost):'';
+ const a=s.j[i],split=excelSplitAssignment(a.assigned_group);for(const [side,flight,team] of [['IN',j.arrFlight,a.arr_group??split.inTeam],['OUT',j.depFlight,a.dep_group??split.outTeam]]){if(!flight||!team)continue;const token=excelTeamToken(team).replace(/\s+/g,'').toUpperCase();const matches=crews.filter(c=>[c.name,c.displayName,crewDisplayName(c.name)].some(v=>String(v||'').replace(/\s+/g,'').toUpperCase()===token));if(matches.length===1)assignments[assignKey(j,side)]=matches[0].id;else unresolved.push(flight+': '+team);}
+ assignments[memoKey(j)]=a.remarks||'';return j;});
+ towJobs=[]; // Excel snapshot has no TOW job/role mapping; do not invent it.
+ $('#flightSource').textContent=`EXCEL ${jobs.length}행${unresolved.length?' · 담당 미확인 '+unresolved.length+'건':''}`;$('#flightSource').title=unresolved.join('\n');$('#rosterSource').textContent=`EXCEL ${s.c.length}개 편성 행`;renderAll();
+}
+async function refreshExcelJob(full=false){
+ if(!excelJobReady||excelJobBusy)return;
+ const date=$('#opDate').value||todayLocal();excelJobBusy=true;excelJobControls();
+ try{const snap=await readExcelJob(date);if(date!==($('#opDate').value||todayLocal()))return;
+ if(snap){if(full||excelJobLoadedDate!==date||excelJobStamp!==snap.stamp){excelJobSnapshot=snap;excelJobStamp=snap.stamp;excelJobLoadedDate=date;applyExcelJob(snap);await loadGseCloud(false);renderGseAssignments();}}
+ else if(full||excelJobLoadedDate!==date||excelJobSnapshot){excelJobSnapshot=null;excelJobStamp='';await legacyReloadAll();excelJobLoadedDate=date;}
+ }catch(e){console.error('EXCEL job refresh',e);if(excelJobLoadedDate!==date){jobs=[];crews=[];towJobs=[];assignments={};renderAll();}$('#flightSource').textContent='EXCEL 조회 오류 · '+(e.message||e);}
+ finally{excelJobBusy=false;excelJobControls();}
+}
+function reloadAll(){excelJobQueue=excelJobQueue.catch(()=>{}).then(async()=>{while(excelJobBusy)await new Promise(r=>setTimeout(r,100));await refreshExcelJob(true);});return excelJobQueue;}
+setInterval(()=>{if(excelJobReady&&!document.hidden)refreshExcelJob(false);},10000);
+
 $('#opDate').value=todayLocal();$('#changeConfirmBtn').onclick=clearChangeAck;startChangeAckPolling();$('#prevDay').onclick=()=>shiftDate(-1);$('#nextDay').onclick=()=>shiftDate(1);$('#todayBtn').onclick=()=>{$('#opDate').value=todayLocal();reloadAll();};$('#reloadBtn').onclick=reloadAll;
 $('#crewFilter').onchange=()=>{activeCrewFilter=$('#crewFilter').value||'';renderJobs();};
 $('#jobSearch').oninput=()=>{activeJobSearch=$('#jobSearch').value||'';renderJobs();};
@@ -2201,14 +2246,14 @@ setInterval(()=>{if(document.visibilityState==='visible')persistJobStateNow();},
 window.addEventListener('beforeunload',()=>{
   try{
     const date=$('#opDate').value||todayLocal();
-    localStorage.setItem('jas_job_assign_v1_'+date,JSON.stringify(assignments));
+    if(!excelJobLocked())localStorage.setItem('jas_job_assign_v1_'+date,JSON.stringify(assignments));
   }catch{}
 });
 document.addEventListener('visibilitychange',()=>{
   if(document.visibilityState==='hidden')persistJobStateNow();
 });
 
-$('#refreshRosterBtn').onclick=async()=>{await loadStoredSkd();renderAttendance();renderAll();};
+$('#refreshRosterBtn').onclick=()=>reloadAll();
 $('#refreshGseBtn').onclick=()=>loadGseCloud(true);
 document.addEventListener('click',e=>{
   if(e.target.closest('.memberCount'))return;
@@ -2261,7 +2306,7 @@ async function enterApp(session){
   }catch(e){await sb.auth.signOut().catch(()=>{});showLogin(e.message||String(e));return;}
   const ov=document.getElementById('authOverlay');if(ov)ov.classList.add('hidden');
   const ub=$('#userBadge'); if(ub)ub.textContent=session.user.email||'사용자';
-  try{await reloadAll();}catch(e){console.error('dashboard load error',e);}
+  excelJobReady=true;try{await reloadAll();}catch(e){console.error('dashboard load error',e);}
 }
 const loginForm=document.getElementById('loginForm');
 $('#signupToggleBtn')?.addEventListener('click',()=>setAuthMode(authMode==='login'?'signup':'login'));
