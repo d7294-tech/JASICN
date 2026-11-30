@@ -977,6 +977,75 @@ function buildAutoBoardRows(date){
   for(const [g,members] of [...byGroup.entries()].sort((a,b)=>Number(a[0])-Number(b[0]))){
     members.sort((a,b)=>(a.crewSeq||999)-(b.crewSeq||999));
 
+    const codes=new Map();
+    members.forEach((x,i)=>{
+      const code=String(x.code||'').trim().toUpperCase();
+      if(x.status!=='WORK' && x.status!=='HOLIDAY_WORK')return;
+      if(!codes.has(code))codes.set(code,Array(Math.max(6,members.length)).fill(''));
+      codes.get(code)[i]=x.name||'';
+    });
+    for(const [code,names] of codes){
+      const holiday=/^R[AP]/.test(code);
+      const pm=/^(?:R|H)?P/.test(code);
+      const row={group:g,code,cls:holiday?'sky':'',names,kind:holiday?'holiday':'normal'};
+      (holiday?(pm?holidayAfternoon:holidayMorning):(pm?afternoon:morning)).push(row);
+    }
+  }
+
+  morning.sort((a,b)=>Number(a.group)-Number(b.group));
+  afternoon.sort((a,b)=>Number(a.group)-Number(b.group));
+  holidayMorning.sort((a,b)=>Number(a.group)-Number(b.group));
+  holidayAfternoon.sort((a,b)=>Number(a.group)-Number(b.group));
+
+  const sosanRows=[];
+  for(const sg of ['소산1','소산2','소산3']){
+    const members=sosanGroups.get(sg)||[];
+    if(!members.length)continue;
+    members.sort((a,b)=>(a.crewSeq||999)-(b.crewSeq||999));
+    const active=members.filter(x=>x.status==='WORK');
+    const code=mostCommonCode(active,()=>true).code || '';
+    const names=active.map(x=>x.name||'').filter(Boolean).slice(0,6);
+    while(names.length<6)names.push('');
+    if(names.some(Boolean)){
+      sosanRows.push({group:sg,code,cls:'tow',names,kind:'tow'});
+    }
+  }
+
+  return [
+    ...morning,
+    ...holidayMorning,
+    ...sosanRows.filter(r=>/^A|^RA/i.test(r.code)),
+    {group:'오전 통제',code:'',cls:'control',names:Array(6).fill(''),manualOnly:true},
+    {group:'오후 통제',code:'',cls:'control',names:Array(6).fill(''),manualOnly:true},
+    ...afternoon,
+    ...holidayAfternoon,
+    ...sosanRows.filter(r=>/^P|^RP/i.test(r.code))
+  ];
+}
+function buildLegacyBoardRows(date){
+  const day=selectedDayData(date);
+  const byGroup=new Map();
+  const sosanGroups=new Map([['소산1',[]],['소산2',[]],['소산3',[]]]);
+
+  day.forEach(x=>{
+    const raw=String(x.group||'').trim().replace(/\s+/g,'');
+    const g=normGroup(raw);
+
+    if(/^소산[123]$/.test(raw)){
+      sosanGroups.get(raw).push(x);
+      return;
+    }
+
+    if(!/^\d+$/.test(g))return;
+    if(!byGroup.has(g))byGroup.set(g,[]);
+    byGroup.get(g).push(x);
+  });
+
+  const morning=[], afternoon=[], holidayMorning=[], holidayAfternoon=[];
+
+  for(const [g,members] of [...byGroup.entries()].sort((a,b)=>Number(a[0])-Number(b[0]))){
+    members.sort((a,b)=>(a.crewSeq||999)-(b.crewSeq||999));
+
     const active=members.filter(x=>x.status==='WORK' && !/^R[AP]/i.test(String(x.code||'').trim()));
     if(active.length){
       const workCode=mostCommonCode(active,()=>true).code || String(active[0].code||'').trim().toUpperCase();
@@ -1039,7 +1108,7 @@ function buildAutoBoardRows(date){
     ...sosanRows.filter(r=>/^P|^RP/i.test(r.code))
   ];
 }
-function rowKey(r,idx){return `${idx}|${r.group}|${r.code}|${r.kind||''}`;}
+function rowKey(r,idx){return `v4|${r.group}|${r.code}|${r.kind||''}`;}
 function boardNameValue(td){
   const n=td?.querySelector?.('.towName');
   return (n?n.textContent:td?.textContent||'').trim();
@@ -1089,6 +1158,22 @@ async function saveSummarySnapshot(date){
   return snap;
 }
 
+function migrateBoardKeys(date){
+  const oldRows=buildLegacyBoardRows(date), ov=loadBoardOverrides(date), edits=loadCellEdits(date);
+  let changed=false, changedEdits=false;
+  oldRows.forEach((r,i)=>{
+    const old=`${i}|${r.group}|${r.code}|${r.kind||''}`, next=rowKey(r,i);
+    for(const k of Object.keys(ov))if(k.startsWith(old+'|')){
+      const nk=next+k.slice(old.length);if(!Object.prototype.hasOwnProperty.call(ov,nk))ov[nk]=ov[k];delete ov[k];changed=true;
+    }
+    for(const k of Object.keys(edits)){
+      let nk='';if(k===`rowExtra|${i}`)nk=`rowExtra|${next}`;
+      else if(k.startsWith(`color|${i}|`))nk=`color|${next}|${k.split('|').pop()}`;
+      if(nk){if(!Object.prototype.hasOwnProperty.call(edits,nk))edits[nk]=edits[k];delete edits[k];changedEdits=true;}
+    }
+  });
+  if(changed)saveBoardOverrides(date,ov);if(changedEdits)saveCellEdits(date,edits);
+}
 function renderManualBoard(date){
   clearExcelRange(); selectedBoardCell=null; excelAnchorCell=null;
   const d=new Date(date+'T00:00:00'),days=['일','월','화','수','목','금','토'];
@@ -1098,12 +1183,13 @@ function renderManualBoard(date){
     return;
   }
   if(!Number.isNaN(d.getTime()))$('#manualBoardTitle').textContent=`${d.getFullYear()}년 ${d.getMonth()+1}월 ${d.getDate()}일 ${days[d.getDay()]}요일`;
+  migrateBoardKeys(date);
   const rows=buildAutoBoardRows(date),ov=loadBoardOverrides(date);
   $('#crewBadge')&&($('#crewBadge').textContent=`${rows.filter(r=>/^\d+$/.test(r.group)).length}개 조`);
   $('#manualBoardBody').innerHTML=rows.map((r,idx)=>{
     const rk=rowKey(r,idx),autoCode=r.code||'',shownCode=Object.prototype.hasOwnProperty.call(ov,`${rk}|code`)?ov[`${rk}|code`]:autoCode;
     const names=[...(r.names||[])];while(names.length<6)names.push('');
-    const cells=names.slice(0,6).map((autoName,i)=>{
+    const cells=names.map((autoName,i)=>{
       const k=`${rk}|${i}`,has=Object.prototype.hasOwnProperty.call(ov,k),shown=has?ov[k]:autoName;
       const cls='nameCell'+(!autoName?' vacancy':'')+(has?' manualOverride':'');
       return `<td class="${cls}" contenteditable="true" data-auto="${esc(autoName)}">${esc(shown)}</td>`;
@@ -1232,18 +1318,18 @@ function boardCellId(td){
   const tr=td.closest('tr'); if(!tr)return '';
   const rows=[...document.querySelectorAll('#manualBoardBody tr')];
   const ri=rows.indexOf(tr), ci=[...tr.children].indexOf(td);
-  return ri+'|'+ci;
+  return tr.dataset.rowkey+'|'+ci;
 }
 function applySavedCellEdits(date){
   const edits=loadCellEdits(date), rows=[...document.querySelectorAll('#manualBoardBody tr')];
   rows.forEach((tr,ri)=>{
-    const extra=Math.max(0,Number(edits['rowExtra|'+ri]||0));
+    const extra=Math.max(0,Number(edits['rowExtra|'+tr.dataset.rowkey]||0));
     for(let n=0;n<extra;n++){
       const td=document.createElement('td');td.className='nameCell';td.contentEditable='true';td.textContent='';
       tr.appendChild(td);
     }
     [...tr.children].forEach((td,ci)=>{
-      const color=edits['color|'+ri+'|'+ci];
+      const color=edits['color|'+tr.dataset.rowkey+'|'+ci];
       if(color){td.style.setProperty('--manual-bg',color);td.classList.add('manualCellColor');}
     });
   });
@@ -1262,7 +1348,7 @@ function addBoardCell(){
   const td=document.createElement('td');td.className='nameCell';td.contentEditable='true';td.textContent='';
   tr.appendChild(td);
   const edits=loadCellEdits(selectedDay().date);
-  edits['rowExtra|'+ri]=Number(edits['rowExtra|'+ri]||0)+1;saveCellEdits(selectedDay().date,edits);
+  edits['rowExtra|'+tr.dataset.rowkey]=Number(edits['rowExtra|'+tr.dataset.rowkey]||0)+1;saveCellEdits(selectedDay().date,edits);
   selectBoardCell(td);
 }
 function deleteBoardCell(){
@@ -1274,7 +1360,7 @@ function deleteBoardCell(){
   if(cells.length<=8)return alert('기본 명단 6칸은 유지됩니다. 추가한 셀만 삭제할 수 있습니다.');
   selectedBoardCell.remove();selectedBoardCell=null;
   const edits=loadCellEdits(selectedDay().date);
-  edits['rowExtra|'+ri]=Math.max(0,Number(edits['rowExtra|'+ri]||0)-1);saveCellEdits(selectedDay().date,edits);
+  edits['rowExtra|'+tr.dataset.rowkey]=Math.max(0,Number(edits['rowExtra|'+tr.dataset.rowkey]||0)-1);saveCellEdits(selectedDay().date,edits);
 }
 
 async function openSummary(){
