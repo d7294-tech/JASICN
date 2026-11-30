@@ -2214,6 +2214,13 @@ async function readExcelJob(date){
  if(stamps.size!==1||!f.length||!c.length||f.length!==j.length||f.some((x,i)=>x.row_no!==j[i].row_no))throw new Error('EXCEL snapshot incomplete; retry');
  return {date,f,c,j,stamp:[...stamps][0]};
 }
+function excelSnapshotAssignment(raw, hasIn, hasOut){
+ const txt=excelCellText(raw);
+ if(!txt.includes('|'))return excelSplitAssignment(txt);
+ const parts=txt.split('|').map(x=>x.trim());
+ if(parts.length!==2 || !(hasIn&&hasOut) || parts.some(x=>!x))return {inTeam:'',outTeam:'',invalid:true};
+ return {inTeam:parts[0],outTeam:parts[1]};
+}
 function applyExcelJob(s){
  const counts=new Map();
  crews=operationalCrewList(s.c.map(r=>{let name=String(r.group_no||'').trim(),code=r.shift_code||'';const k=name+'|'+code;const n=(counts.get(k)||0)+1;counts.set(k,n);return {id:'EXCEL|'+k+'|'+n,name,code,members:Array.isArray(r.members)?r.members.filter(Boolean).map(String):[],memberRoles:{},shift:shiftForCode(code)};}));
@@ -2221,7 +2228,7 @@ function applyExcelJob(s){
  assignments={};const unresolved=[];
  jobs=s.f.map((r,i)=>{const j={arrFlight:r.arr_flt||'',depFlight:r.dep_flt||'',reg:r.reg||'',sta:r.sta||'',eta:r.eta||r.sta||'',std:r.std||'',etd:r.etd||r.std||'',arrSpot:r.arr_spot||'',depSpot:r.dep_spot||'',org:r.origin||'',dest:r.destination||'',towSpot:'',arrRemark:'',depRemark:'',detail:{},excelRow:r.row_no};
  j.inStart=j.eta?shiftTime(j.eta,-inPre):'';j.inEnd=j.eta?shiftTime(j.eta,inPost):'';j.outStart=j.etd?shiftTime(j.etd,-outPre):'';j.outEnd=j.etd?shiftTime(j.etd,outPost):'';
- const a=s.j[i],split=excelSplitAssignment(a.assigned_group);for(const [side,flight,team] of [['IN',j.arrFlight,a.arr_group??split.inTeam],['OUT',j.depFlight,a.dep_group??split.outTeam]]){if(!flight||!team)continue;const token=excelTeamToken(team).replace(/\s+/g,'').toUpperCase();const matches=crews.filter(c=>[c.name,c.displayName,crewDisplayName(c.name)].some(v=>String(v||'').replace(/\s+/g,'').toUpperCase()===token));if(matches.length===1)assignments[assignKey(j,side)]=matches[0].id;else unresolved.push(flight+': '+team);}
+ const a=s.j[i],split=excelSnapshotAssignment(a.assigned_group,!!j.arrFlight,!!j.depFlight);if(split.invalid)unresolved.push((j.arrFlight||j.depFlight)+': '+a.assigned_group+' (담당 입력 오류)');if(!split.invalid)for(const [side,flight,team] of [['IN',j.arrFlight,a.arr_group??split.inTeam],['OUT',j.depFlight,a.dep_group??split.outTeam]]){if(!flight||!team)continue;const token=excelTeamToken(team).replace(/\s+/g,'').toUpperCase();const matches=crews.filter(c=>[c.name,c.displayName,crewDisplayName(c.name)].some(v=>String(v||'').replace(/\s+/g,'').toUpperCase()===token));if(matches.length===1)assignments[assignKey(j,side)]=matches[0].id;else unresolved.push(flight+': '+team);}
  assignments[memoKey(j)]=a.remarks||'';return j;});
  towJobs=[]; // Excel snapshot has no TOW job/role mapping; do not invent it.
  $('#flightSource').textContent=`EXCEL ${jobs.length}행${unresolved.length?' · 담당 미확인 '+unresolved.length+'건':''}`;$('#flightSource').title=unresolved.join('\n');$('#rosterSource').textContent=`EXCEL ${s.c.length}개 편성 행`;renderAll();
