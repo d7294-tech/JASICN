@@ -29,7 +29,7 @@ main{padding:16px 18px 28px;max-width:1900px;margin:auto}.toolbar{display:flex;g
 .dailyBoard table{border-collapse:collapse;border-spacing:0;min-width:980px;width:100%;font-size:14px;background:#fff;color:#111}
 .dailyBoard th,.dailyBoard td{position:static;border:1px solid #111;padding:6px 7px;text-align:center;background:#fff;color:#111;height:37px}
 .dailyBoard th{font-weight:900}.dailyBoard td.boardGroup{font-weight:900;width:70px}.dailyBoard td.boardCode{font-weight:900;width:72px}.dailyBoard td.nameCell{min-width:105px}
-.towRoleSelect{display:block;width:100%;margin-top:5px;background:#08182a;color:#fff;border:1px solid #31506d;border-radius:5px;padding:3px 4px;font-size:10px;font-weight:900}.towName{display:block;min-height:18px;outline:none}.dailyBoard tr.tow td.nameCell{vertical-align:top}
+
 .dailyBoard td[contenteditable="true"]{outline:none}.dailyBoard td[contenteditable="true"]:focus{box-shadow:inset 0 0 0 2px #27d3ff}.dailyBoard td.nameCell.vacancy{background:#fffdf0}.dailyBoard td.nameCell.manualOverride{box-shadow:inset 0 0 0 2px #ffbf3c}
 .dailyBoard tr.sky td{background:#b7d7ef}.dailyBoard tr.green td:first-child,.dailyBoard tr.green td:nth-child(2){background:#cce8b0}
 .dailyBoard tr.yellow td:first-child,.dailyBoard tr.yellow td:nth-child(2){background:#ffe699}.dailyBoard tr.orange td:first-child,.dailyBoard tr.orange td:nth-child(2){background:#f4b183}
@@ -1044,16 +1044,14 @@ function boardNameValue(td){
   const n=td?.querySelector?.('.towName');
   return (n?n.textContent:td?.textContent||'').trim();
 }
-function boardRoleValue(td){
-  return td?.querySelector?.('.towRoleSelect')?.value||'';
-}
+
 function collectBoardOverrides(date){
   const current=loadBoardOverrides(date);
   document.querySelectorAll('#manualBoardBody tr').forEach(tr=>{
     const rk=tr.dataset.rowkey;if(!rk)return;
     const autoCode=tr.dataset.autocode||'',code=tr.querySelector('.boardCode')?.textContent.trim()||'';
     if(code!==autoCode)current[`${rk}|code`]=code;else delete current[`${rk}|code`];
-    [...tr.querySelectorAll('td.nameCell')].forEach((td,i)=>{const auto=td.dataset.auto||'',val=boardNameValue(td),k=`${rk}|${i}`;if(val!==auto)current[k]=val;else delete current[k];const role=boardRoleValue(td),rkRole=`${rk}|role|${i}`;if(role)current[rkRole]=role;else delete current[rkRole]});
+    [...tr.querySelectorAll('td.nameCell')].forEach((td,i)=>{const auto=td.dataset.auto||'',val=boardNameValue(td),k=`${rk}|${i}`;if(val!==auto)current[k]=val;else delete current[k];delete current[`${rk}|role|${i}`]});
   });
   saveBoardOverrides(date,current);
 }
@@ -1064,9 +1062,8 @@ function buildSummarySnapshotFromBoard(date){
     const group=tr.children[0]?.textContent.trim()||'';
     const code=tr.children[1]?.textContent.trim()||'';
     const nameCells=[...tr.querySelectorAll('td.nameCell')];
-    const pairs=nameCells.map(td=>({name:boardNameValue(td),role:boardRoleValue(td)})).filter(x=>x.name);
-    const names=pairs.map(x=>x.name),roles=pairs.map(x=>x.role||'');
-    return {group,code,names,roles,count:names.length,rowIndex:idx};
+    const names=nameCells.map(boardNameValue).filter(Boolean);
+    return {group,code,names,count:names.length,rowIndex:idx};
   }).filter(r=>r.group && r.names.length>0);
   return {
     date,
@@ -1109,10 +1106,6 @@ function renderManualBoard(date){
     const cells=names.slice(0,6).map((autoName,i)=>{
       const k=`${rk}|${i}`,has=Object.prototype.hasOwnProperty.call(ov,k),shown=has?ov[k]:autoName;
       const cls='nameCell'+(!autoName?' vacancy':'')+(has?' manualOverride':'');
-      if(r.kind==='tow'){
-        const role=ov[`${rk}|role|${i}`]||'';
-        return `<td class="${cls}" data-auto="${esc(autoName)}"><span class="towName" contenteditable="true">${esc(shown)}</span><select class="towRoleSelect" title="TOW 역할"><option value="" ${!role?'selected':''}>역할</option><option value="인터폰" ${role==='인터폰'?'selected':''}>인터폰</option><option value="작동자" ${role==='작동자'?'selected':''}>작동자</option><option value="공통" ${role==='공통'?'selected':''}>공통</option></select></td>`;
-      }
       return `<td class="${cls}" contenteditable="true" data-auto="${esc(autoName)}">${esc(shown)}</td>`;
     }).join('');
     return `<tr class="${esc(r.cls||'')}" data-rowkey="${esc(rk)}" data-autocode="${esc(autoCode)}"><td class="boardGroup">${esc(r.group||'')}</td><td class="boardCode" contenteditable="true">${esc(shownCode)}</td>${cells}</tr>`;
@@ -1350,7 +1343,6 @@ $('#groupFilter').onchange=render;$('#statusFilter').onchange=render;$('#search'
 
 $('#manualBoardBody').addEventListener('mousedown',e=>{
   if(e.button!==0)return; const td=e.target.closest('td'); if(!editableBoardCell(td))return;
-  if(e.target.closest('.towRoleSelect'))return;
   e.preventDefault(); excelDragging=true;
   if(e.shiftKey&&excelAnchorCell)setExcelRange(excelAnchorCell,td); else setExcelRange(td,td);
   // preventDefault() above suppresses the browser's normal focus, so explicitly focus the active cell.
@@ -1358,7 +1350,7 @@ $('#manualBoardBody').addEventListener('mousedown',e=>{
 });
 $('#manualBoardBody').addEventListener('mouseover',e=>{if(!excelDragging)return;const td=e.target.closest('td');if(editableBoardCell(td)&&excelAnchorCell)setExcelRange(excelAnchorCell,td);});
 document.addEventListener('mouseup',()=>{excelDragging=false;});
-$('#manualBoardBody').addEventListener('dblclick',e=>{const td=e.target.closest('td');if(editableBoardCell(td)&&!e.target.closest('.towRoleSelect'))enterExcelEdit(td);});
+$('#manualBoardBody').addEventListener('dblclick',e=>{const td=e.target.closest('td');if(editableBoardCell(td))enterExcelEdit(td);});
 $('#manualBoardBody').addEventListener('click',e=>{
   const td=e.target.closest('td');
   if(!td)return;
@@ -1389,7 +1381,6 @@ $('#manualBoardBody').addEventListener('keydown',e=>{
   if(e.key==='F2'&&!editing){e.preventDefault();enterExcelEdit(td);return;}
 });
 $('#manualBoardBody').addEventListener('input',scheduleBoardAutosave);
-$('#manualBoardBody').addEventListener('change',e=>{if(e.target.classList.contains('towRoleSelect'))scheduleBoardAutosave();});
 $('#manualBoardBody').addEventListener('blur',scheduleBoardAutosave,true);
 document.querySelectorAll('.colorBtn').forEach(b=>b.onclick=()=>setSelectedCellColor(b.dataset.cellcolor));
 $('#clearCellColorBtn').onclick=()=>setSelectedCellColor('');
