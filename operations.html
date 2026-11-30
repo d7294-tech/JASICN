@@ -1536,6 +1536,8 @@ function findQuickTurnDep(a,usedDep){
  return best;
 }
 function buildTurns(){
+  if(excelOpsDate===($('#opDate')?.value||todayLocal()) && excelOpsRows.length){applyExcelOpsRows(excelOpsDate,excelOpsRows);return;}
+
   const out=[], usedDep=new Set(), usedArr=new Set();
   const depByFlight=new Map();
   for(const d of departures){if(!depByFlight.has(d.flight))depByFlight.set(d.flight,[]);depByFlight.get(d.flight).push(d);}
@@ -1590,6 +1592,8 @@ function updateLiveStamp(date){
   $('#liveStamp').textContent=fmtLiveStamp(saved);
 }
 async function syncApi(opts={}){
+ if(excelOpsBusy || excelOpsDate===($('#opDate')?.value||todayLocal())) return false;
+
  const silent=!!opts.silent;
  if(liveRefreshRunning)return false;
  const key=$('#apiKey').value.trim();
@@ -1633,6 +1637,8 @@ async function syncApi(opts={}){
  }finally{liveRefreshRunning=false;b.disabled=false;b.textContent='LIVE 갱신·저장'}
 }
 async function manualSaveCurrent(){
+ if(excelOpsBusy || excelOpsDate===($('#opDate')?.value||todayLocal())) return;
+
   const b=$('#manualSaveBtn'),date=$('#opDate').value||todayLocal();if(!date)return;
   const old=b.textContent;b.disabled=true;b.textContent='저장 중...';
   try{
@@ -1680,7 +1686,7 @@ async function checkLiveDayRollover(){
   if(wasLiveDate){$('#opDate').value=nowDay;await onDateChanged();updateLiveStamp(nowDay);if($('#autoLive')?.checked)setTimeout(()=>syncApi({silent:true}),1500);}
 }
 function showErr(title,msg){const e=$('#errbox');e.style.display='block';e.textContent=title+'\n'+msg}function hideErr(){$('#errbox').style.display='none';$('#errbox').textContent=''}
-function sourceBadge(x){return x?.source==='RCM'?'<span class="source src-only">RCM ONLY</span>':'<span class="source src-api">API</span>'}
+function sourceBadge(x){return x?.source==='EXCEL'?'<span class="source src-api">EXCEL</span>':x?.source==='RCM'?'<span class="source src-only">RCM ONLY</span>':'<span class="source src-api">API</span>'}
 function loFlagHtml(t){
   const d=t.detail||{};
   if(t.rcmNextLoIn) return '<span class="tag tag-lo">L/O IN</span>';
@@ -1929,6 +1935,8 @@ function depSpotHtml(t){
 function commonVal(av,dv,cls){const a=String(av||'').trim(),d=String(dv||'').trim();if(!a&&!d)return'-';const v=a&&d&&a!==d?`${esc(a)} → ${esc(d)}`:esc(a||d);return `<span class="${cls}">${v}</span><span class="source src-api">API</span>`;}
 function fmtOutTime(t){const d=t.d;if(!d)return'-';let v=d.est||d.sched||'';if(!v)return'-';return esc(v);}
 function regCellHtml(t){
+ if(t.a?.source==='EXCEL'||t.d?.source==='EXCEL') return esc(t.reg||'-')+'<span class="source src-rcm">EXCEL</span>';
+
   const flights=[t.a?.flight,t.d?.flight].filter(Boolean);
   const selectedDate=$('#opDate')?.value||todayLocal();
   const editable=flights.some(f=>{const p=prefix(f);return p==='AK'||p==='KN'||p==='IT';});
@@ -2375,7 +2383,7 @@ async function migrateLocalToCloud(){
   $('#opDate').value=current; await onDateChanged(); alert(`CLOUD 이전 완료: ${done}일`);
 }
 
-async function onDateChanged(){
+async function legacyOpsDateChanged(){
   const date=$('#opDate').value||todayLocal(); const today=todayLocal();
   lastChangeCloudUpdatedAt='';
   loadPendingLiveChanges(date);
@@ -2398,6 +2406,67 @@ async function onDateChanged(){
   if(date<today){if(loadSnapshot(date)){markFinal(date);setMode('FINAL','FINAL');applyDateLock(date);$('#apiNote').className='note apiok';$('#apiNote').textContent=`${date} FINAL 마감본 · 로컬 최종 저장자료 고정`;return;}render();setMode('FINAL','FINAL · 저장본 없음');$('#apiNote').className='note warn';$('#apiNote').textContent=`${date} 마감일 · 저장된 API 자료 없음 · ${savedRcm?'RCM만 존재':'RCM 없음'}`;return;}
   render();applyDateLock(date);setMode('PLAN','계획자료');$('#apiNote').className='note warn';$('#apiNote').textContent=`${date} 미래일 · API 자료 없음 · ${savedRcm?'RCM은 연결/TOW 보정자료로만 저장됨':'RCM 없음'}`;
 }
+// Excel snapshot is authoritative for the selected day; legacy data remains untouched.
+let excelOpsDate='', excelOpsRows=[], excelOpsBusy=false, excelOpsQueue=Promise.resolve(), excelOpsStamp='';
+function applyExcelOpsRows(date, rows){
+  arrivals=[];departures=[];turns=[];
+  const side=(r,k)=>{
+    const a=k==='A', flight=normFlt(a?r.arr_flt:r.dep_flt);
+    if(!flight)return null;
+    return {kind:k,flight,line:prefix(flight),opDate:date,airportCode:(a?r.origin:r.destination)||'',sched:(a?r.sta:r.std)||'',est:(a?r.eta:r.etd)||'',spot:(a?r.arr_spot:r.dep_spot)||'',actual:'',gate:'',carousel:'',remark:'',raw:{},source:'EXCEL'};
+  };
+  for(const r of rows){
+    const a=side(r,'A'),d=side(r,'D'); if(!a&&!d)continue;
+    if(a)arrivals.push(a);if(d)departures.push(d);
+    turns.push(makeTurn(a,d,r.reg||'',!!(a&&d),null));
+  }
+}
+function excelOpsControls(active){
+  applyDateLock($('#opDate').value||todayLocal());
+  for(const id of ['syncBtn','manualSaveBtn','rcmFile','sampleRcmBtn','clearBtn','autoLive']){
+    const el=document.getElementById(id);if(el){if(active){el.disabled=true;}else if(!['syncBtn','rcmFile','sampleRcmBtn'].includes(id)){el.disabled=false;}}
+  }
+}
+async function readExcelOps(date){
+  const permission=await sb.rpc('jas_excel_can_read');
+  if(permission.error||permission.data!==true)throw new Error('EXCEL 조회 권한 확인 실패');
+  const rows=[];
+  for(let offset=0;;offset+=500){
+    const {data,error}=await sb.from('jas_excel_flights').select('*').eq('flight_date',date).order('row_no').range(offset,offset+499);
+    if(error)throw error; rows.push(...(data||[]));if(!data||data.length<500)break;
+  }
+  return rows;
+}
+async function refreshExcelOps(full=false){
+  if(!appStarted||excelOpsBusy||liveRefreshRunning)return;
+  const date=$('#opDate').value||todayLocal();excelOpsBusy=true;
+  try{
+    const rows=await readExcelOps(date);
+    if(!appStarted||date!==$('#opDate').value)return;
+    if(!rows.length){
+      if(full||excelOpsDate===date){excelOpsDate='';excelOpsRows=[];excelOpsStamp='';excelOpsControls(false);await legacyOpsDateChanged();}return;
+    }
+    const stamp=JSON.stringify(rows);
+    if(!full&&excelOpsDate===date&&stamp===excelOpsStamp)return;
+    excelOpsDate=date;excelOpsRows=rows;excelOpsStamp=stamp;
+    if(full){loadLoadAssignments(date);loadOutFltCgoLocal(date);loadPendingLiveChanges(date);await loadManualTowOverrides(date);}
+    if(!appStarted||date!==$('#opDate').value)return;
+    applyExcelOpsRows(date,rows);await loadLdmCloud(date);
+    if(!appStarted||date!==$('#opDate').value)return;
+    excelOpsControls(true);setMode('STORED','EXCEL');
+    $('#cloudBadge').textContent='EXCEL '+date;
+    $('#apiNote').className='note apiok';$('#apiNote').textContent=date+' · EXCEL 저장자료 '+rows.length+'행 · 운항 수정은 엑셀에서 진행 · LDM 별도 유지';
+    render();
+  }catch(e){
+    if(date!==$('#opDate').value)return;
+    $('#apiNote').className='note apierr';$('#apiNote').textContent='EXCEL 조회 실패 · '+(e.message||e);
+    if(excelOpsDate!==date){arrivals=[];departures=[];turns=[];render();}
+  }finally{excelOpsBusy=false;}
+}
+function onDateChanged(){
+  excelOpsQueue=excelOpsQueue.catch(()=>{}).then(async()=>{while(excelOpsBusy||liveRefreshRunning)await new Promise(r=>setTimeout(r,100));await refreshExcelOps(true);});return excelOpsQueue;
+}
+setInterval(()=>{if(!document.hidden&&appStarted&&!excelOpsBusy)refreshExcelOps(false);},10000);
 $('#firebaseConnectBtn')?.addEventListener('click',firebaseConnectInteractive);
 $('#firebaseSendBtn')?.addEventListener('click',async()=>{const date=$('#opDate')?.value||todayLocal();await firebaseSyncFlights(date,{manual:true});});
 initFirebaseJas3();
@@ -2410,7 +2479,7 @@ $('#syncBtn').onclick=()=>syncApi({silent:false});$('#manualSaveBtn').onclick=ma
 // This ensures a rendering/startup error cannot prevent the login form from working.
 $('#signupToggleBtn')?.addEventListener('click',()=>jasSetAuthMode(jasAuthMode==='login'?'signup':'login'));
 $('#loginForm').addEventListener('submit',async e=>{e.preventDefault();try{const r=await jasAuthSubmit();if(r&&r!=='signup')await enterApp(r);}catch(err){const msg=$('#loginMsg');if(msg){msg.className='login-msg';msg.textContent=(jasAuthMode==='signup'?'회원가입 실패: ':'로그인 실패: ')+(err?.message||String(err));}}});
-$('#logoutBtn').addEventListener('click',async()=>{await sb.auth.signOut();appStarted=false;apiKeyCloudLoaded=false;arrivals=[];departures=[];turns=[];allApiArrivals=[];allApiDepartures=[];allApiLoadedAt='';if($('#apiKey'))$('#apiKey').value='';if($('#paxApiKey'))$('#paxApiKey').value='';localStorage.removeItem(API_KEY_LOCAL);localStorage.removeItem(PAX_KEY_LOCAL);try{render();}catch{}showLogin('로그아웃되었습니다.');});
+$('#logoutBtn').addEventListener('click',async()=>{await sb.auth.signOut();appStarted=false;excelOpsDate='';excelOpsRows=[];excelOpsStamp='';apiKeyCloudLoaded=false;arrivals=[];departures=[];turns=[];allApiArrivals=[];allApiDepartures=[];allApiLoadedAt='';if($('#apiKey'))$('#apiKey').value='';if($('#paxApiKey'))$('#paxApiKey').value='';localStorage.removeItem(API_KEY_LOCAL);localStorage.removeItem(PAX_KEY_LOCAL);try{render();}catch{}showLogin('로그아웃되었습니다.');});
 $('#towModalClose').onclick=()=>{$('#towModal').classList.remove('show');$('#towModal').setAttribute('aria-hidden','true');};$('#towModal').addEventListener('click',e=>{if(e.target===$('#towModal'))$('#towModalClose').click();});document.addEventListener('keydown',e=>{if(e.key==='Escape'&&$('#towModal').classList.contains('show'))$('#towModalClose').click();});
 sb.auth.onAuthStateChange((event,session)=>{
   if(event==='SIGNED_OUT')showLogin();
